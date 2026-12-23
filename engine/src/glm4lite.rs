@@ -54,6 +54,7 @@ pub mod plan;
 pub(crate) mod tests;
 
 use crate::gguf::{self, Gguf};
+use crate::litegpu::{Act, Placement, Products};
 use mat::{dot16, Bytes, Mat};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -305,7 +306,42 @@ pub struct Glm {
     /// Every layer's picks of every position run so far, when `record` is set (the gates compare them).
     pub picks: Vec<Vec<Picks>>,
     pub record: bool,
+    /// Where the products run (`litegpu`): the exact path's order by default.
+    pub prod: Products,
+    /// Every expert's picks so far, layer by layer (the tiers' counts).
+    pub counts: Vec<u64>,
+    /// The drafting block, where the file has one, and whether drafts come from it (`use_mtp`); then every position's
+    /// final normed state (`hs`, llama.cpp's h_nextn), which the block reads.
+    pub mtp: Option<GlmMtp>,
+    pub mtp_on: bool,
+    hs: Vec<Vec<f32>>,
     _files: Vec<Arc<Bytes>>,
+}
+
+/// GLM-4.7-Flash's MTP block (llama.cpp's llama_model_deepseek2::graph_mtp): at position p it reads the model's final
+/// state of position p - 1 and the token at p (each RMS-normed, then joined and projected), runs a layer of the model's
+/// kind on a cache of its own, and gives the next token's logits from its state normed again; that state stands for
+/// the model's in the next draft. Its drafts are checked by the model as every draft is: they change how many passes a
+/// text takes, never the text.
+pub struct GlmMtp {
+    layer: Layer,
+    enorm: Vec<f32>,
+    hnorm: Vec<f32>,
+    eh_proj: Mat,
+    head_norm: Vec<f32>,
+    head: Option<Mat>,
+    embd: Option<Mat>,
+    /// The block's keys, of positions 1 on (position p at p - 1).
+    keys: Vec<f32>,
+    len: usize,
+}
+
+impl GlmMtp {
+    /// The bits of the block's keys (the tests compare caches).
+    #[cfg(test)]
+    pub fn keys_bits(&self) -> Vec<u32> {
+        self.keys.iter().map(|v| v.to_bits()).collect()
+    }
 }
 
 impl Glm {
@@ -346,8 +382,7 @@ impl Glm {
         };
         let vec = |name: &str| -> Result<Vec<f32>, String> { Ok(mat(name)?.all()) };
         let c = &cfg;
-        let mut layers = Vec::with_capacity(c.layers);
-        for il in 0..c.layers {
+        let layer = |il: usize| -> Result<Layer, String> {
             let p = |s: &str| format!("blk.{il}.{s}");
             let k_b = mat(&p("attn_k_b.weight"))?;
             let v_b = mat(&p("attn_v_b.weight"))?;
@@ -361,7 +396,7 @@ impl Glm {
                     shared: if c.shared == 1 { Some([mat(&p("ffn_gate_shexp.weight"))?, mat(&p("ffn_up_shexp.weight"))?, mat(&p("ffn_down_shexp.weight"))?]) } else { None },
                 }
             };
-            layers.push(Layer {
+            Ok(Layer {
                 attn_norm: vec(&p("attn_norm.weight"))?,
                 q_a_norm: vec(&p("attn_q_a_norm.weight"))?,
                 kv_a_norm: vec(&p("attn_kv_a_norm.weight"))?,
@@ -373,8 +408,27 @@ impl Glm {
                 o: mat(&p("attn_output.weight"))?,
                 ffn_norm: vec(&p("ffn_norm.weight"))?,
                 ffn,
-            });
-        }
+            })
+        };
+        let layers = (0..c.layers).map(layer).collect::<Result<Vec<_>, _>>()?;
+        // The drafting block, where the file has one (MTP: llama.cpp's graph_mtp), mapped and not used until `use_mtp`.
+        let mtp = if c.nextn == 1 && g.tensors.contains_key(&format!("blk.{}.nextn.eh_proj.weight", c.layers)) {
+            let p = |s: &str| format!("blk.{}.{s}", c.layers);
+            let opt = |s: &str| if g.tensors.contains_key(&p(s)) { mat(&p(s)).map(Some) } else { Ok(None) };
+            Some(GlmMtp {
+                layer: layer(c.layers)?,
+                enorm: vec(&p("nextn.enorm.weight"))?,
+                hnorm: vec(&p("nextn.hnorm.weight"))?,
+                eh_proj: mat(&p("nextn.eh_proj.weight"))?,
+                head_norm: if g.tensors.contains_key(&p("nextn.shared_head_norm.weight")) { vec(&p("nextn.shared_head_norm.weight"))? } else { vec("output_norm.weight")? },
+                head: opt("nextn.shared_head_head.weight")?,
+                embd: opt("nextn.embed_tokens.weight")?,
+                keys: vec![],
+                len: 0,
+            })
+        } else {
+            None
+        };
         Ok(Glm {
             embd: mat("token_embd.weight")?,
             out_norm: vec("output_norm.weight")?,
@@ -383,9 +437,51 @@ impl Glm {
             cache: Cache { layers: vec![vec![]; c.layers], len: 0 },
             picks: vec![],
             record: false,
+            prod: Products::Exact,
+            counts: vec![0; c.layers.saturating_sub(c.dense) * c.experts],
+            mtp,
+            mtp_on: false,
+            hs: vec![],
             _files: files.into_values().collect(),
             cfg,
         })
+    }
+
+    /// The model's matrices other than the routed experts (what the GPU holds first), and every routed expert's three.
+    pub fn matrices(&self) -> (Vec<Mat>, Vec<Vec<Mat>>) {
+        let mut fixed = vec![self.output.clone()];
+        let mut experts = vec![];
+        for l in &self.layers {
+            fixed.extend([l.q_a.clone(), l.q_b.clone(), l.kv_a.clone(), l.o.clone()]);
+            fixed.extend(l.v_b.iter().cloned());
+            match &l.ffn {
+                Ffn::Dense { gate, up, down } => fixed.extend([gate.clone(), up.clone(), down.clone()]),
+                Ffn::Moe { router, experts: ex, shared, .. } => {
+                    fixed.push(router.clone());
+                    if let Some(s) = shared {
+                        fixed.extend(s.iter().cloned());
+                    }
+                    experts.extend((0..ex.gate.rows / ex.ff).map(|e| ex.of(e).to_vec()));
+                }
+            }
+        }
+        (fixed, experts)
+    }
+
+    /// Runs the products on `prod` from now on; with a GPU, its fixed matrices go to VRAM first and the experts to the
+    /// tiers by `place` (`ram` bytes for RAM's). Gives the placement, for the moves between requests.
+    pub fn use_products(&mut self, prod: Products, ram: usize) -> Placement {
+        let (fixed, experts) = self.matrices();
+        if let Some(g) = prod.gpu() {
+            fixed.iter().for_each(|w| {
+                g.upload(w);
+            });
+        }
+        let mut p = Placement::new(experts);
+        p.counts = self.counts.clone();
+        p.place(prod.gpu(), ram);
+        self.prod = prod;
+        p
     }
 
     /// Forgets every position.
@@ -393,6 +489,10 @@ impl Glm {
         self.cache.layers.iter_mut().for_each(Vec::clear);
         self.cache.len = 0;
         self.picks.clear();
+        self.hs.clear();
+        if let Some(m) = &mut self.mtp {
+            (m.keys.clear(), m.len = 0);
+        }
     }
 
     /// Goes back to `len` positions (a draft refused): the keys past it are dropped. Exact: the model keeps nothing else.
@@ -404,6 +504,72 @@ impl Glm {
         if self.record {
             self.picks.truncate(len);
         }
+        if self.mtp_on {
+            self.hs.truncate(len);
+            let m = self.mtp.as_mut().unwrap();
+            m.len = m.len.min(len.saturating_sub(1));
+            m.keys.truncate(m.len * k);
+        }
+    }
+
+    /// Drafts from the MTP block from now on (`propose`), its cache kept beside the model's; an error where the file has
+    /// no drafting block. Every position from now on is run by the block too: start it on an empty model.
+    pub fn use_mtp(&mut self) -> Result<(), String> {
+        if self.mtp.is_none() {
+            return Err("the file has no drafting block (deepseek2.nextn_predict_layers with blk.N.nextn.*)".into());
+        }
+        self.reset();
+        self.mtp_on = true;
+        Ok(())
+    }
+
+    /// The MTP block over `pairs` (the model's state before each position, and its token), in place of positions
+    /// `pos0`...: gives the block's normed states, and leaves its keys in its cache.
+    fn mtp_run(&mut self, pairs: &[(Vec<f32>, u32)], pos0: usize) -> Vec<Vec<f32>> {
+        let c = self.cfg.clone();
+        let prod = self.prod.clone();
+        let m = self.mtp.as_mut().unwrap();
+        let mut x: Vec<Vec<f32>> = pairs
+            .iter()
+            .map(|(h, t)| {
+                let mut e = vec![0f32; c.width];
+                m.embd.as_ref().unwrap_or(&self.embd).row(*t as usize, &mut e);
+                let mut joined = rmsnorm(&e, &m.enorm, c.eps);
+                joined.extend(rmsnorm(h, &m.hnorm, c.eps));
+                joined
+            })
+            .collect();
+        x = many(&prod, &m.eh_proj, &x);
+        let start = m.len;
+        block(&c, &m.layer, &prod, &mut m.keys, start, pos0, &mut x, None);
+        m.len += pairs.len();
+        x.iter().map(|x| rmsnorm(x, &m.head_norm, c.eps)).collect()
+    }
+
+    /// Up to `most` drafts after `next`, the token about to run, from the MTP block: each the largest of the block's
+    /// logits (a tie to the lower token), the block's own state read in place of the model's for the one after. The
+    /// block's cache is left as it was.
+    pub fn mtp_drafts(&mut self, next: u32, most: usize) -> Vec<u32> {
+        let p = self.cache.len;
+        if p == 0 || most == 0 {
+            return vec![];
+        }
+        let k = self.cfg.key_len();
+        let before = self.mtp.as_ref().unwrap().len;
+        let (mut h, mut tok) = (self.hs[p - 1].clone(), next);
+        let mut out = vec![];
+        for i in 0..most {
+            let row = self.mtp_run(&[(h, tok)], p + i).pop().unwrap();
+            let head = self.mtp.as_ref().unwrap().head.clone().unwrap_or_else(|| self.output.clone());
+            let logits = many(&self.prod.clone(), &head, std::slice::from_ref(&row)).pop().unwrap();
+            tok = crate::copydraft::pick(&logits);
+            out.push(tok);
+            h = row;
+        }
+        let m = self.mtp.as_mut().unwrap();
+        m.len = before;
+        m.keys.truncate(before * k);
+        out
     }
 
     /// Runs `tokens` as the next positions, all of them as one batch, and gives each position's logits. A batch gives
@@ -418,126 +584,155 @@ impl Glm {
             row
         }).collect();
         let mut picks_here: Vec<Vec<Picks>> = vec![vec![]; n];
-        let rope = Rope::new(c.rope, c.base);
+        let prod = self.prod.clone();
+        let prod = &prod;
+        let mut counts = std::mem::take(&mut self.counts);
         for (il, l) in self.layers.iter().enumerate() {
-            // Attention.
-            let h: Vec<Vec<f32>> = x.iter().map(|x| rmsnorm(x, &l.attn_norm, c.eps)).collect();
-            let qa = many(&l.q_a, &h);
-            let qa: Vec<Vec<f32>> = qa.iter().map(|v| rmsnorm(v, &l.q_a_norm, c.eps)).collect();
-            let q = many(&l.q_b, &qa);
-            let kvpe = many(&l.kv_a, &h);
-            let keys = &mut self.cache.layers[il];
-            for (t, kv) in kvpe.iter().enumerate() {
-                let mut row = rmsnorm(&kv[..c.kv_rank], &l.kv_a_norm, c.eps);
-                let mut pe = kv[c.kv_rank..].to_vec();
-                rope.rotate(&mut pe, start + t);
-                row.extend(pe);
-                keys.extend(row);
-            }
-            let kl = c.key_len();
-            let qk = c.nope + c.rope;
-            let mut heads_out: Vec<Vec<f32>> = vec![vec![0f32; c.heads * c.v_dim]; n];
-            // The heads on threads of their own: each head's numbers are computed as alone, so their bits do not depend
-            // on how many threads there are.
-            let keys: &[f32] = keys;
-            let per_head: Vec<Vec<Vec<f32>>> = std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..c.heads)
-                    .map(|hd| {
-                        let (q, rope, l, c) = (&q, &rope, l, &c);
-                        scope.spawn(move || {
-                            // The head's absorbed queries, a matrix product over the batch.
-                            let nopes: Vec<Vec<f32>> = q.iter().map(|q| q[hd * qk..hd * qk + c.nope].to_vec()).collect();
-                            let absorbed = many(&l.k_b[hd], &nopes);
-                            let mut lat: Vec<Vec<f32>> = Vec::with_capacity(n);
-                            for t in 0..n {
-                                let mut query = absorbed[t].clone();
-                                let mut pe = q[t][hd * qk + c.nope..(hd + 1) * qk].to_vec();
-                                rope.rotate(&mut pe, start + t);
-                                query.extend(pe);
-                                lat.push(attend(&query, &keys[..(start + t + 1) * kl], kl, c.kv_rank, c.kq_scale()));
-                            }
-                            many(&l.v_b[hd], &lat)
-                        })
-                    })
-                    .collect();
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            for (hd, o) in per_head.iter().enumerate() {
-                for t in 0..n {
-                    heads_out[t][hd * c.v_dim..(hd + 1) * c.v_dim].copy_from_slice(&o[t]);
-                }
-            }
-            let attn = many(&l.o, &heads_out);
-            for (x, a) in x.iter_mut().zip(&attn) {
-                x.iter_mut().zip(a).for_each(|(x, a)| *x = a + *x);
-            }
-            // The feed-forward.
-            let h: Vec<Vec<f32>> = x.iter().map(|x| rmsnorm(x, &l.ffn_norm, c.eps)).collect();
-            let f: Vec<Vec<f32>> = match &l.ffn {
-                Ffn::Dense { gate, up, down } => swiglu(gate, up, down, &h),
-                Ffn::Moe { router, bias, experts, shared } => {
-                    let logits = many(router, &h);
-                    let picks: Vec<Picks> = logits.iter().map(|lg| pick(lg, bias, c.used, c.norm_w, c.scale)).collect();
-                    // Each expert once over the positions that picked it (a prompt's batch computes each picked expert
-                    // once); each position's output is the same bits as alone.
-                    let mut outs: Vec<Vec<Vec<f32>>> = vec![vec![vec![]; c.used]; n];
-                    for e in 0..c.experts {
-                        let who: Vec<(usize, usize)> = picks.iter().enumerate().flat_map(|(t, p)| p.ids.iter().position(|&i| i as usize == e).map(|k| (t, k))).collect();
-                        if who.is_empty() {
-                            continue;
-                        }
-                        let [g, u, d] = experts.of(e);
-                        let hs: Vec<Vec<f32>> = who.iter().map(|&(t, _)| h[t].clone()).collect();
-                        let out = swiglu(&g, &u, &d, &hs);
-                        for ((t, k), o) in who.into_iter().zip(out) {
-                            outs[t][k] = o;
-                        }
-                    }
-                    let sh = shared.as_ref().map(|[g, u, d]| swiglu(g, u, d, &h));
-                    let mut f = Vec::with_capacity(n);
-                    for (t, p) in picks.into_iter().enumerate() {
-                        // ggml_mul by the weights, then ggml_add of the picks in their order, then the shared expert.
-                        let mut acc: Vec<f32> = outs[t][0].iter().map(|v| v * p.weights[0]).collect();
-                        for k in 1..c.used {
-                            acc.iter_mut().zip(&outs[t][k]).for_each(|(a, v)| *a += v * p.weights[k]);
-                        }
-                        if let Some(sh) = &sh {
-                            acc.iter_mut().zip(&sh[t]).for_each(|(a, s)| *a += s);
-                        }
-                        picks_here[t].push(p);
-                        f.push(acc);
-                    }
-                    f
-                }
-            };
-            for (x, f) in x.iter_mut().zip(&f) {
-                x.iter_mut().zip(f).for_each(|(x, f)| *x = f + *x);
-            }
+            let at = il.checked_sub(c.dense).map(|m| m * c.experts);
+            let here = block(&c, l, prod, &mut self.cache.layers[il], start, start, &mut x, at.map(|a| &mut counts[a..a + c.experts]));
+            here.into_iter().enumerate().for_each(|(t, p)| picks_here[t].push(p));
         }
+        self.counts = counts;
         self.cache.len += n;
         if self.record {
             self.picks.extend(picks_here);
         }
         let normed: Vec<Vec<f32>> = x.iter().map(|x| rmsnorm(x, &self.out_norm, c.eps)).collect();
-        many(&self.output, &normed)
+        if self.mtp_on {
+            // The block's own positions for these: (the state before, the token) of every one past the first.
+            let pairs: Vec<(Vec<f32>, u32)> = (0..n).filter(|&t| start + t >= 1).map(|t| (if t == 0 { self.hs[start - 1].clone() } else { normed[t - 1].clone() }, tokens[t])).collect();
+            if !pairs.is_empty() {
+                let pos0 = start.max(1);
+                self.mtp_run(&pairs, pos0);
+            }
+            self.hs.extend(normed.iter().cloned());
+        }
+        many(prod, &self.output, &normed)
     }
 }
 
-/// W xs[i] for every i.
-fn many(w: &Mat, xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
-    let mut ys = vec![vec![0f32; w.rows]; xs.len()];
-    let xr: Vec<&[f32]> = xs.iter().map(|x| x.as_slice()).collect();
-    let mut yr: Vec<&mut [f32]> = ys.iter_mut().map(|y| y.as_mut_slice()).collect();
-    w.gemv_many(&xr, &mut yr);
-    ys
+/// One layer over a batch of positions, in place on `x`: MLA attention over `keys` (the layer's cache, `start` positions
+/// in it before the batch; the batch's rope positions from `pos0`), then the feed-forward. Gives each position's picks
+/// (none for a dense layer); `counts`, where given, the layer's experts' counts of picks. The MTP block (`GlmMtp`) is a
+/// layer of the same kind on a cache of its own.
+fn block(c: &Config, l: &Layer, prod: &Products, keys: &mut Vec<f32>, start: usize, pos0: usize, x: &mut [Vec<f32>], mut counts: Option<&mut [u64]>) -> Vec<Picks> {
+    let n = x.len();
+    let rope = Rope::new(c.rope, c.base);
+    let mut here = vec![];
+    // Attention.
+    let h: Vec<Vec<f32>> = x.iter().map(|x| rmsnorm(x, &l.attn_norm, c.eps)).collect();
+    let qa = many(prod, &l.q_a, &h);
+    let qa: Vec<Vec<f32>> = qa.iter().map(|v| rmsnorm(v, &l.q_a_norm, c.eps)).collect();
+    let q = many(prod, &l.q_b, &qa);
+    let kvpe = many(prod, &l.kv_a, &h);
+    for (t, kv) in kvpe.iter().enumerate() {
+        let mut row = rmsnorm(&kv[..c.kv_rank], &l.kv_a_norm, c.eps);
+        let mut pe = kv[c.kv_rank..].to_vec();
+        rope.rotate(&mut pe, pos0 + t);
+        row.extend(pe);
+        keys.extend(row);
+    }
+    let kl = c.key_len();
+    let qk = c.nope + c.rope;
+    let mut heads_out: Vec<Vec<f32>> = vec![vec![0f32; c.heads * c.v_dim]; n];
+    // The heads on threads of their own: each head's numbers are computed as alone, so their bits do not depend
+    // on how many threads there are.
+    let keys: &[f32] = keys;
+    let per_head: Vec<Vec<Vec<f32>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..c.heads)
+            .map(|hd| {
+                let (q, rope, l, c) = (&q, &rope, l, &c);
+                let prod = prod;
+                scope.spawn(move || {
+                    // The head's absorbed queries, a matrix product over the batch.
+                    let nopes: Vec<Vec<f32>> = q.iter().map(|q| q[hd * qk..hd * qk + c.nope].to_vec()).collect();
+                    let absorbed = many(prod, &l.k_b[hd], &nopes);
+                    let mut lat: Vec<Vec<f32>> = Vec::with_capacity(n);
+                    for t in 0..n {
+                        let mut query = absorbed[t].clone();
+                        let mut pe = q[t][hd * qk + c.nope..(hd + 1) * qk].to_vec();
+                        rope.rotate(&mut pe, pos0 + t);
+                        query.extend(pe);
+                        lat.push(attend(&query, &keys[..(start + t + 1) * kl], kl, c.kv_rank, c.kq_scale()));
+                    }
+                    many(prod, &l.v_b[hd], &lat)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for (hd, o) in per_head.iter().enumerate() {
+        for t in 0..n {
+            heads_out[t][hd * c.v_dim..(hd + 1) * c.v_dim].copy_from_slice(&o[t]);
+        }
+    }
+    let attn = many(prod, &l.o, &heads_out);
+    for (x, a) in x.iter_mut().zip(&attn) {
+        x.iter_mut().zip(a).for_each(|(x, a)| *x = a + *x);
+    }
+    // The feed-forward.
+    let h: Vec<Vec<f32>> = x.iter().map(|x| rmsnorm(x, &l.ffn_norm, c.eps)).collect();
+    let f: Vec<Vec<f32>> = match &l.ffn {
+        Ffn::Dense { gate, up, down } => swiglu(prod, gate, up, down, &h),
+        Ffn::Moe { router, bias, experts, shared } => {
+            let logits = many(prod, router, &h);
+            let picks: Vec<Picks> = logits.iter().map(|lg| pick(lg, bias, c.used, c.norm_w, c.scale)).collect();
+            // Each expert once over the positions that picked it (a prompt's batch computes each picked expert
+            // once); each position's output is the same bits as alone.
+            let mut outs: Vec<Vec<Vec<f32>>> = vec![vec![vec![]; c.used]; n];
+            let mut jobs = vec![];
+            let mut whos = vec![];
+            for e in 0..c.experts {
+                let who: Vec<(usize, usize)> = picks.iter().enumerate().flat_map(|(t, p)| p.ids.iter().position(|&i| i as usize == e).map(|k| (t, k))).collect();
+                if who.is_empty() {
+                    continue;
+                }
+                if let Some(counts) = counts.as_deref_mut() {
+                    counts[e] += who.len() as u64;
+                }
+                jobs.push((experts.of(e).to_vec(), who.iter().map(|&(t, _)| h[t].clone()).collect::<Vec<_>>()));
+                whos.push(who);
+            }
+            // The experts of VRAM on the GPU while the CPU computes the others (litegpu::Products::experts).
+            for (who, out) in whos.into_iter().zip(prod.experts(&jobs, Act::SwiGlu)) {
+                for ((t, k), o) in who.into_iter().zip(out) {
+                    outs[t][k] = o;
+                }
+            }
+            let sh = shared.as_ref().map(|[g, u, d]| swiglu(prod, g, u, d, &h));
+            let mut f = Vec::with_capacity(n);
+            for (t, p) in picks.into_iter().enumerate() {
+                // ggml_mul by the weights, then ggml_add of the picks in their order, then the shared expert.
+                let mut acc: Vec<f32> = outs[t][0].iter().map(|v| v * p.weights[0]).collect();
+                for k in 1..c.used {
+                    acc.iter_mut().zip(&outs[t][k]).for_each(|(a, v)| *a += v * p.weights[k]);
+                }
+                if let Some(sh) = &sh {
+                    acc.iter_mut().zip(&sh[t]).for_each(|(a, s)| *a += s);
+                }
+                here.push(p);
+                f.push(acc);
+            }
+            f
+        }
+    };
+    for (x, f) in x.iter_mut().zip(&f) {
+        x.iter_mut().zip(f).for_each(|(x, f)| *x = f + *x);
+    }
+    here
+}
+
+/// W xs[i] for every i, where `p` says.
+fn many(p: &Products, w: &Mat, xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    p.many(w, xs)
 }
 
 /// down(silu(gate h) * up h) for each h.
-fn swiglu(gate: &Mat, up: &Mat, down: &Mat, h: &[Vec<f32>]) -> Vec<Vec<f32>> {
-    let g = many(gate, h);
-    let u = many(up, h);
+fn swiglu(p: &Products, gate: &Mat, up: &Mat, down: &Mat, h: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    let g = many(p, gate, h);
+    let u = many(p, up, h);
     let act: Vec<Vec<f32>> = g.iter().zip(&u).map(|(g, u)| g.iter().zip(u).map(|(&g, &u)| silu(g) * u).collect()).collect();
-    many(down, &act)
+    many(p, down, &act)
 }
 
 /// ggml's silu: v / (1 + exp(-v)).
@@ -596,6 +791,31 @@ pub fn attend(query: &[f32], keys: &[f32], kl: usize, kv: usize, scale: f32) -> 
             let mut part = 0f32;
             for j in chunk..end {
                 part = p[j].mul_add(keys[j * kl + d], part);
+            }
+            *o += part;
+        }
+    }
+    out
+}
+
+/// `attend`'s order over chosen rows: the softmax of query . key times `scale` over `keys`, summing `values`; lanes and
+/// chunks by a row's place in the list (NemoChonk's sparse attention, whose kept positions are listed in order).
+pub fn attend_rows(query: &[f32], keys: &[&[f32]], values: &[&[f32]], scale: f32) -> Vec<f32> {
+    let n = keys.len();
+    let scores: Vec<f32> = keys.iter().map(|k| dot16(query, k) * scale).collect();
+    let m = scores.iter().fold(f32::NEG_INFINITY, |a, &s| a.max(s));
+    let e: Vec<f32> = scores.iter().map(|&s| (s - m).exp()).collect();
+    let mut lanes = [0f32; 16];
+    e.iter().enumerate().for_each(|(j, &v)| lanes[j % 16] += v);
+    let sum = mat::fold(&lanes);
+    let p: Vec<f32> = e.iter().map(|v| v / sum).collect();
+    let mut out = vec![0f32; values.first().map_or(0, |v| v.len())];
+    for chunk in (0..n).step_by(CHUNK) {
+        let end = (chunk + CHUNK).min(n);
+        for (d, o) in out.iter_mut().enumerate() {
+            let mut part = 0f32;
+            for j in chunk..end {
+                part = p[j].mul_add(values[j][d], part);
             }
             *o += part;
         }
